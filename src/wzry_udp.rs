@@ -127,6 +127,7 @@ pub struct BatchedWzrySocket {
     hop_idx: Arc<AtomicUsize>,
     reported_peer: Option<SocketAddr>,
     local_is_v6: bool,
+    is_connected: bool,
 }
 
 impl Debug for BatchedWzrySocket {
@@ -136,6 +137,7 @@ impl Debug for BatchedWzrySocket {
             .field("enable_wzry", &self.enable_wzry)
             .field("write_hdr", &self.write_hdr)
             .field("read_hdr", &self.read_hdr)
+            .field("is_connected", &self.is_connected)
             .finish()
     }
 }
@@ -162,6 +164,27 @@ impl BatchedWzrySocket {
                 hop_idx.store(rand::thread_rng().gen_range(0..targets.len()), Ordering::Relaxed);
             }
         }
+        // When port hopping is disabled on the client, connect() the UDP socket so
+        // Linux skips per-packet route lookups and destination address copies on TX.
+        let mut is_connected = false;
+        if !is_server && hop_targets.is_none() {
+            if let Some(peer) = reported_peer {
+                let norm = if local_is_v6 {
+                    match peer {
+                        SocketAddr::V4(v4) => {
+                            SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+                        }
+                        v6 => v6,
+                    }
+                } else {
+                    peer
+                };
+                if sock.connect(norm).is_ok() {
+                    is_connected = true;
+                    tracing::debug!("BatchedWzrySocket connected to {} (fast TX path)", norm);
+                }
+            }
+        }
         let s = Arc::new(Self {
             io: Arc::new(AsyncFd::new(sock)?),
             is_server,
@@ -175,6 +198,7 @@ impl BatchedWzrySocket {
             hop_idx: hop_idx.clone(),
             reported_peer,
             local_is_v6,
+            is_connected,
         });
         Ok((s, hop_idx))
     }
@@ -209,7 +233,15 @@ impl BatchedWzrySocket {
         if seg_size == 0 || transmit.contents.is_empty() {
             return Ok(());
         }
-        let dest = SockAddr::from(self.effective_dest(transmit.destination));
+        let dest_opt = if self.is_connected {
+            None
+        } else {
+            Some(SockAddr::from(self.effective_dest(transmit.destination)))
+        };
+        let (msg_name_ptr, msg_namelen) = match dest_opt {
+            Some(ref d) => (d.as_ptr() as *mut libc::c_void, d.len() as _),
+            None => (std::ptr::null_mut(), 0 as _),
+        };
         let total_bytes = transmit.contents.len();
         let total_msgs = (total_bytes + seg_size - 1) / seg_size;
         let fd = self.io.get_ref().as_raw_fd();
@@ -253,8 +285,8 @@ impl BatchedWzrySocket {
                         iov_len: chunk.len() as _,
                     });
                     let mut mh: libc::msghdr = unsafe { std::mem::zeroed() };
-                    mh.msg_name = dest.as_ptr() as *mut libc::c_void;
-                    mh.msg_namelen = dest.len() as _;
+                    mh.msg_name = msg_name_ptr;
+                    mh.msg_namelen = msg_namelen;
                     mh.msg_iov = unsafe { iov_ptr.add(i * 2) };
                     mh.msg_iovlen = 2 as _;
                     mmsgs[i].write(libc::mmsghdr {
@@ -272,8 +304,8 @@ impl BatchedWzrySocket {
                         iov_len: chunk.len() as _,
                     });
                     let mut mh: libc::msghdr = unsafe { std::mem::zeroed() };
-                    mh.msg_name = dest.as_ptr() as *mut libc::c_void;
-                    mh.msg_namelen = dest.len() as _;
+                    mh.msg_name = msg_name_ptr;
+                    mh.msg_namelen = msg_namelen;
                     mh.msg_iov = unsafe { iov_ptr.add(i) };
                     mh.msg_iovlen = 1 as _;
                     mmsgs[i].write(libc::mmsghdr {
