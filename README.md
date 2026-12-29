@@ -11,15 +11,15 @@ High-performance Rust QUIC proxy tailored for high-RTT cross-ocean links, single
 - **0-RTT UDP**: client picks non-zero session ID locally; server auto-creates session on first datagram
 - **Optional RS FEC**: systematic Cauchy RS FEC over GF(2^8), zero buffering delay on data shards, 8ms parity flush, automatic duplicate for small single packets (≤300B)
 - **Port Hopping**: `"server": "ip:67,68,123,2123,3386"` or ranges `"ip:20000-30000"` with `"hop_interval": 10`
-- **Inbounds**: SOCKS5 (TCP + UDP), Linux TCP `REDIRECT`, Linux UDP `TPROXY`
+- **Inbounds**: SOCKS5 (TCP + UDP), Linux TCP `REDIRECT`, Linux UDP `TPROXY`, TCP port relay (`relay_tcps`)
 
 ## Static musl binaries
 - `hysteria-rs-amd64` (`x86_64-unknown-linux-musl`, ~4.1 MB, fat LTO)
-- `hysteria-rs-arm64` (`aarch64-unknown-linux-musl`, ~3.5 MB)
-- `hysteria-rs-linux-arm` (`armv7-unknown-linux-musleabihf`, ~3.3 MB, verified on Debian 9 / Linux 3.10.108)
+- `hysteria-rs-arm64` (`aarch64-unknown-linux-musl`, ~3.4 MB, verified on Armbian 12 / Linux 6.1.142, `3.2 MB` RSS)
+- `hysteria-rs-linux-arm` (`armv7-unknown-linux-musleabihf`, ~3.3 MB, verified on Debian 9 / Linux 3.10.108, `2.1 MB` RSS)
 
 ## Tuning Options (optional JSON fields)
-- `initial_mtu`: static QUIC initial/fixed MTU (default `1200`; `1360`–`1400` cuts PPS by ~13–17% without DPLPMTUD probing bugs)
+- `initial_mtu`: static QUIC initial/fixed MTU (default `1200`; `1360`–`1420` cuts PPS without DPLPMTUD probing bugs)
 - `cwnd_mult`: Brutal window multiplier (default `1.0` = `1.25×` effective pacing via quinn's pacer; `1.25`–`1.5` pushes closer to line rate on clean paths)
 - `ack_threshold`: RFC 9000 ACK Frequency threshold (default `0` = QUIC default every 2 pkts; `10`–`16` sharply cuts uplink ACK PPS and server CPU)
 
@@ -30,11 +30,14 @@ High-performance Rust QUIC proxy tailored for high-RTT cross-ocean links, single
 | Go `v1.3.5-v5` `wzry+XPlus` | 97.6 Mbps | 66.8% | 146 | ~49–76 MB | 20.8 MB |
 | Go `hysteria-v2.12.1` `salamander` | 95.9 Mbps | 63.9% | 150 | — | — |
 | Go `hysteria-v2.12.1` `NO_obfs` (Brutal) | 155.5 Mbps | 48.7% | 319 | — | — |
-| **`hysteria-rs` `wzry + FEC`** (`:123`, `mtu=1360, a=10`) | **177.0 Mbps** | 68.9% | **257** | **4.0 MB** | **4.1 MB** |
-| **`hysteria-rs` `wzry`** (`:68`, `mtu=1360, a=10, m=1.0`) | **184.9 Mbps** | 55.2% | **335** | **4.1 MB** | **4.1 MB** |
-| **`hysteria-rs` `wzry`** (`:68`, 3-stream `mtu=1400, a=16, m=1.2`) | **193.2 Mbps** | 51.6% | **374** | **4.1 MB** | **4.1 MB** |
+| `hysteria-rs` `wzry + lazy FEC` (`:123`, 3-stream `mtu=1420, a=16, m=1.2`) | **194.7 Mbps** | 80.7% | 241 | **4.1 MB** | **4.1 MB** |
+| **`hysteria-rs` `wzry` zero-copy** (`:68`, 3-stream `mtu=1420, a=16, m=1.4`) | **210.4 Mbps** | 81.8% | 257 | **4.1 MB** | **4.1 MB** |
 | **`hysteria-rs` `udp` GSO/GRO** (`:67`, 1-stream `mtu=1400, a=16, m=1.5`) | **197.3 Mbps** (210.8 steady) | ~20–40% | — | **4.1 MB** | **4.1 MB** |
 | **`hysteria-rs` `udp` GSO/GRO** (`:67`, 3-stream `350M, mtu=1400, a=16, m=1.5`) | **266.1 Mbps** | **43.7%** | **609** | **4.1 MB** | **4.1 MB** |
+
+### ARMv7 Loopback (Debian 9 / Linux `3.10.108`, 16 MB HTTP)
+- Go `v1.3.5` (`udp` / `wzry`): `29.6` / `31.1 Mbps`
+- `hysteria-rs` (`wzry`, zero-copy `mtu=1400`): **`62.7 Mbps`** (`2.0×` Go), `relay_tcps`: **`60.5 Mbps`**, RSS **`2.1 MB`**
 
 ## UDP Whitelist Probe Findings (`10.0.0.2` ↔ `172.96.248.74`, 30×1200B echo)
 Non-whitelisted UDP ports hit a strict **5-packet burst policer (`83.3–90%` loss)**. Out of 41 probed ports:
@@ -44,5 +47,6 @@ Non-whitelisted UDP ports hit a strict **5-packet burst policer (`83.3–90%` lo
 - **Not whitelisted (`83.3–90%` loss, incl. `2123`, `3386`)**: `69, 88, 137, 138, 389, 443, 464, 500, 514, 535, 546, 547, 631, 1194, 1434, 1645, 1646, 1701, 1900, 2123, 2152, 3386, 3478, 3544, 4789, 5060, 5061, 5353, 8000, 12345, 19302, 27015, 30000, 51820` (`53` = 100% loss)
 
 ## Changelog
+- `62d41ad3`: Added `relay_tcps` inbound (128KB copy buffers), bumped `redirect_tcp` to 128KB, switched `wzry` `sendmmsg` to zero-copy 2-iovec scatter-gather TX (dropped `send_buf`), and replaced 4ms FEC flush interval with `Notify`-driven lazy flush (0% idle CPU).
 - `c1ad250e`: Live atomic Brutal `target_bps` (single-client exact, multi-client cap fallback), configurable `cwnd_mult` (default `1.0`), `initial_mtu`, `ack_threshold` (ACK Frequency), `ack_rate` update stride 16, stack-allocated zero-alloc `sendmmsg`/`recvmmsg` (`BATCH_SIZE=64`), 128KB TCP copy buffers, `lto = "fat"`.
 - `0741f746`: Fixed lost-wakeup deadlock in `BatchedWzrySocket::poll_recv` (`guard.clear_ready()` now re-polls `poll_read_ready`), reused `send_buf`/`recv_buf`, handled partial `sendmmsg`, tracked `write_would_block`, kept `Endpoint` alive in `ActiveConn`, and added Linux wakeup regression test.
