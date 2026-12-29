@@ -37,7 +37,7 @@ High-performance Rust QUIC proxy tailored for high-RTT cross-ocean links, single
 
 ### ARMv7 Loopback (Debian 9 / Linux `3.10.108`, 16 MB HTTP)
 - Go `v1.3.5` (`udp` / `wzry`): `29.6` / `31.1 Mbps`
-- `hysteria-rs` (`wzry`, zero-copy `mtu=1400`): **`62.7 Mbps`** (`2.0×` Go), `relay_tcps`: **`60.5 Mbps`**, RSS **`2.1 MB`**
+- `hysteria-rs` (`wzry`, zero-copy + `connect()` fast TX, `mtu=1400`): **`66.4 Mbps`** (`2.14×` Go), `relay_tcps`: **`60.5 Mbps`**, RSS **`2.1 MB`**
 
 ## UDP Whitelist Probe Findings (`10.0.0.2` ↔ `172.96.248.74`, 30×1200B echo)
 Non-whitelisted UDP ports hit a strict **5-packet burst policer (`83.3–90%` loss)**. Out of 41 probed ports:
@@ -47,6 +47,7 @@ Non-whitelisted UDP ports hit a strict **5-packet burst policer (`83.3–90%` lo
 - **Not whitelisted (`83.3–90%` loss, incl. `2123`, `3386`)**: `69, 88, 137, 138, 389, 443, 464, 500, 514, 535, 546, 547, 631, 1194, 1434, 1645, 1646, 1701, 1900, 2123, 2152, 3386, 3478, 3544, 4789, 5060, 5061, 5353, 8000, 12345, 19302, 27015, 30000, 51820` (`53` = 100% loss)
 
 ## Changelog
+- `bd74a9a9`: Client `connect()`s UDP socket when port hopping is disabled (`msg_name=NULL` in `sendmmsg`, skipping per-packet kernel route lookup on TX).
 - `62d41ad3`: Added `relay_tcps` inbound (128KB copy buffers), bumped `redirect_tcp` to 128KB, switched `wzry` `sendmmsg` to zero-copy 2-iovec scatter-gather TX (dropped `send_buf`), and replaced 4ms FEC flush interval with `Notify`-driven lazy flush (0% idle CPU).
 - `c1ad250e`: Live atomic Brutal `target_bps` (single-client exact, multi-client cap fallback), configurable `cwnd_mult` (default `1.0`), `initial_mtu`, `ack_threshold` (ACK Frequency), `ack_rate` update stride 16, stack-allocated zero-alloc `sendmmsg`/`recvmmsg` (`BATCH_SIZE=64`), 128KB TCP copy buffers, `lto = "fat"`.
 - `0741f746`: Fixed lost-wakeup deadlock in `BatchedWzrySocket::poll_recv` (`guard.clear_ready()` now re-polls `poll_read_ready`), reused `send_buf`/`recv_buf`, handled partial `sendmmsg`, tracked `write_would_block`, kept `Endpoint` alive in `ActiveConn`, and added Linux wakeup regression test.
