@@ -14,22 +14,35 @@ High-performance Rust QUIC proxy tailored for high-RTT cross-ocean links, single
 - **Inbounds**: SOCKS5 (TCP + UDP), Linux TCP `REDIRECT`, Linux UDP `TPROXY`
 
 ## Static musl binaries
-- `hysteria-rs-amd64` (`x86_64-unknown-linux-musl`, ~4.2 MB)
+- `hysteria-rs-amd64` (`x86_64-unknown-linux-musl`, ~4.1 MB, fat LTO)
 - `hysteria-rs-arm64` (`aarch64-unknown-linux-musl`, ~3.5 MB)
 - `hysteria-rs-linux-arm` (`armv7-unknown-linux-musleabihf`, ~3.3 MB, verified on Debian 9 / Linux 3.10.108)
 
-## Live Benchmark (1-vCPU SierraForest VPS, ~182ms RTT, 100MB HTTP download)
+## Tuning Options (optional JSON fields)
+- `initial_mtu`: static QUIC initial/fixed MTU (default `1200`; `1360`–`1400` cuts PPS by ~13–17% without DPLPMTUD probing bugs)
+- `cwnd_mult`: Brutal window multiplier (default `1.0` = `1.25×` effective pacing via quinn's pacer; `1.25`–`1.5` pushes closer to line rate on clean paths)
+- `ack_threshold`: RFC 9000 ACK Frequency threshold (default `0` = QUIC default every 2 pkts; `10`–`16` sharply cuts uplink ACK PPS and server CPU)
+
+## Live Benchmark (1-vCPU SierraForest VPS, ~182ms RTT, 300 Mbps line)
 
 | Implementation / Mode | Throughput | Server CPU | Efficiency (Mbps/core) | RSS | Binary |
 |---|---:|---:|---:|---:|---:|
-| Go `v1.3.5-v5` `wzry+XPlus` | 97.6 Mbps | 66.8% | 146 | ~49-76 MB | 20.8 MB |
+| Go `v1.3.5-v5` `wzry+XPlus` | 97.6 Mbps | 66.8% | 146 | ~49–76 MB | 20.8 MB |
 | Go `hysteria-v2.12.1` `salamander` | 95.9 Mbps | 63.9% | 150 | — | — |
 | Go `hysteria-v2.12.1` `NO_obfs` (Brutal) | 155.5 Mbps | 48.7% | 319 | — | — |
-| **`hysteria-rs` `wzry + FEC`** (`:123`) | **149.6 Mbps** | 75.0% | **199** | **4.1 MB** | **4.2 MB** |
-| **`hysteria-rs` `wzry` (`sendmmsg`)** (`:68`) | **151.1 Mbps** | 65.9% | **229** | **12.4 MB** | **4.2 MB** |
-| **`hysteria-rs` `udp` (`GSO/GRO`)** (`:67`) | **190.8 Mbps**\* | **39.0%** | **489** | **21.2 MB** | **4.2 MB** |
+| **`hysteria-rs` `wzry + FEC`** (`:123`, `mtu=1360, a=10`) | **177.0 Mbps** | 68.9% | **257** | **4.0 MB** | **4.1 MB** |
+| **`hysteria-rs` `wzry`** (`:68`, `mtu=1360, a=10, m=1.0`) | **184.9 Mbps** | 55.2% | **335** | **4.1 MB** | **4.1 MB** |
+| **`hysteria-rs` `wzry`** (`:68`, 3-stream `mtu=1400, a=16, m=1.2`) | **193.2 Mbps** | 51.6% | **374** | **4.1 MB** | **4.1 MB** |
+| **`hysteria-rs` `udp` GSO/GRO** (`:67`, 1-stream `mtu=1400, a=16, m=1.5`) | **197.3 Mbps** (210.8 steady) | ~20–40% | — | **4.1 MB** | **4.1 MB** |
+| **`hysteria-rs` `udp` GSO/GRO** (`:67`, 3-stream `350M, mtu=1400, a=16, m=1.5`) | **266.1 Mbps** | **43.7%** | **609** | **4.1 MB** | **4.1 MB** |
 
-\* `udp` on `:67` transferred 38.9 MB in 1.63s (`ack_rate=0.97`, server ran at `target_mbps=500.0` before per-connection rate override); `wzry` (`:68`) and `wzry + FEC` (`:123`) completed the full 104.9 MB download in 5.55s and 5.61s respectively.
+## UDP Whitelist Probe Findings (`10.0.0.2` ↔ `172.96.248.74`, 30×1200B echo)
+Non-whitelisted UDP ports hit a strict **5-packet burst policer (`83.3–90%` loss)**. Out of 41 probed ports:
+- **Clean (0–6.7% loss)**: `67` (DHCP, 0%), `68` (DHCP, 0%), `123` (NTP, 0%), `1813` (RADIUS Acct, 0%), `4500` (IPsec NAT-T, 6.7%)
+- **Partially allowed**: `1812` (RADIUS Auth, 20.0%)
+- **Production active (not echo-probed)**: `520` (RIP), `161` (SNMP)
+- **Not whitelisted (`83.3–90%` loss, incl. `2123`, `3386`)**: `69, 88, 137, 138, 389, 443, 464, 500, 514, 535, 546, 547, 631, 1194, 1434, 1645, 1646, 1701, 1900, 2123, 2152, 3386, 3478, 3544, 4789, 5060, 5061, 5353, 8000, 12345, 19302, 27015, 30000, 51820` (`53` = 100% loss)
 
 ## Changelog
-- `0741f746`: Fixed lost-wakeup deadlock in `BatchedWzrySocket::poll_recv` (`guard.clear_ready()` now re-polls `poll_read_ready`), added zero-alloc reusable `send_buf`/`recv_buf` batch buffers, handled partial `sendmmsg`, tracked `write_would_block`, kept `Endpoint` alive in `ActiveConn`, and added Linux wakeup regression test.
+- `c1ad250e`: Live atomic Brutal `target_bps` (single-client exact, multi-client cap fallback), configurable `cwnd_mult` (default `1.0`), `initial_mtu`, `ack_threshold` (ACK Frequency), `ack_rate` update stride 16, stack-allocated zero-alloc `sendmmsg`/`recvmmsg` (`BATCH_SIZE=64`), 128KB TCP copy buffers, `lto = "fat"`.
+- `0741f746`: Fixed lost-wakeup deadlock in `BatchedWzrySocket::poll_recv` (`guard.clear_ready()` now re-polls `poll_read_ready`), reused `send_buf`/`recv_buf`, handled partial `sendmmsg`, tracked `write_would_block`, kept `Endpoint` alive in `ActiveConn`, and added Linux wakeup regression test.
