@@ -65,8 +65,56 @@ pub async fn run_redirect_tcp(client: Arc<HyClient>, listen: String) -> Result<(
             let _ = tokio::io::copy_bidirectional_with_sizes(
                 &mut stream,
                 &mut qstream,
-                64 * 1024,
-                64 * 1024,
+                128 * 1024,
+                128 * 1024,
+            )
+            .await;
+        });
+    }
+}
+
+fn split_host_port(s: &str) -> Result<(String, u16)> {
+    let idx = s
+        .rfind(':')
+        .ok_or_else(|| anyhow::anyhow!("invalid remote address: {}", s))?;
+    let host = s[..idx].trim_matches(|c| c == '[' || c == ']').to_string();
+    let port: u16 = s[idx + 1..].parse()?;
+    Ok((host, port))
+}
+
+pub async fn run_relay_tcp(
+    client: Arc<HyClient>,
+    listen: String,
+    remote: String,
+    timeout_sec: u64,
+) -> Result<()> {
+    let addr = normalize(&listen)?;
+    let (rhost, rport) = split_host_port(&remote)?;
+    let listener = TcpListener::bind(addr).await?;
+    let idle = Duration::from_secs(timeout_sec.max(30));
+    tracing::info!("TCP Relay listening on {} -> {}:{}", addr, rhost, rport);
+    loop {
+        let (mut stream, src) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let c = client.clone();
+        let h = rhost.clone();
+        tokio::spawn(async move {
+            let (send, recv) = match c.dial_tcp(&h, rport).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!("relay_tcp {} -> {}:{} dial failed: {}", src, h, rport, e);
+                    return;
+                }
+            };
+            let mut qstream = tokio::io::join(recv, send);
+            let _ = tokio::time::timeout(
+                idle,
+                tokio::io::copy_bidirectional_with_sizes(
+                    &mut stream,
+                    &mut qstream,
+                    128 * 1024,
+                    128 * 1024,
+                ),
             )
             .await;
         });

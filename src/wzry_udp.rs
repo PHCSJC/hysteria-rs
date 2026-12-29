@@ -120,7 +120,6 @@ pub struct BatchedWzrySocket {
     write_hdr: usize,
     read_hdr: usize,
     hdr: Mutex<HeaderState>,
-    send_buf: Mutex<Vec<u8>>,
     recv_buf: Mutex<Vec<u8>>,
     write_would_block: Arc<AtomicBool>,
     // Optional client-side port hopping targets
@@ -170,7 +169,6 @@ impl BatchedWzrySocket {
             write_hdr,
             read_hdr,
             hdr: Mutex::new(HeaderState::new()),
-            send_buf: Mutex::new(vec![0u8; BATCH_SIZE * MAX_WIRE_PKT]),
             recv_buf: Mutex::new(vec![0u8; BATCH_SIZE * MAX_WIRE_PKT]),
             write_would_block: Arc::new(AtomicBool::new(false)),
             hop_targets,
@@ -212,65 +210,77 @@ impl BatchedWzrySocket {
             return Ok(());
         }
         let dest = SockAddr::from(self.effective_dest(transmit.destination));
-        let wire_seg = self.write_hdr + seg_size;
         let total_bytes = transmit.contents.len();
         let total_msgs = (total_bytes + seg_size - 1) / seg_size;
-
-        let mut send_buf = self.send_buf.lock().unwrap();
-        let needed = total_msgs.min(BATCH_SIZE) * wire_seg;
-        if send_buf.len() < needed {
-            send_buf.resize(needed, 0);
-        }
-
         let fd = self.io.get_ref().as_raw_fd();
+
+        // Zero-copy scatter-gather TX:
+        // - `wzry`: iovec[0] points to tiny stack header (14B/22B), iovec[1] points directly into `transmit.contents`
+        // - `udp`:  iovec[0] points directly into `transmit.contents` (no header, zero memcpy!)
         let mut msg_offset = 0usize;
         while msg_offset < total_msgs {
             let batch_n = (total_msgs - msg_offset).min(BATCH_SIZE);
-            let mut iovecs: [std::mem::MaybeUninit<libc::iovec>; BATCH_SIZE] =
+            let mut hdr_buf = [0u8; BATCH_SIZE * WZRY_UP_HDR];
+            let mut iovecs: [std::mem::MaybeUninit<libc::iovec>; BATCH_SIZE * 2] =
                 unsafe { std::mem::MaybeUninit::uninit().assume_init() };
             let mut mmsgs: [std::mem::MaybeUninit<libc::mmsghdr>; BATCH_SIZE] =
                 unsafe { std::mem::MaybeUninit::uninit().assume_init() };
 
-            {
-                let mut hdr = if self.enable_wzry {
-                    Some(self.hdr.lock().unwrap())
-                } else {
-                    None
-                };
-                let mut buf_off = 0usize;
+            let iov_ptr = iovecs.as_mut_ptr() as *mut libc::iovec;
+            if self.enable_wzry {
+                {
+                    let mut h = self.hdr.lock().unwrap();
+                    for i in 0..batch_n {
+                        let slot = &mut hdr_buf[i * self.write_hdr..(i + 1) * self.write_hdr];
+                        if self.is_server {
+                            h.write_down(slot);
+                        } else {
+                            h.write_up(slot);
+                        }
+                    }
+                }
                 for i in 0..batch_n {
                     let start = (msg_offset + i) * seg_size;
                     let end = (start + seg_size).min(total_bytes);
                     let chunk = &transmit.contents[start..end];
-                    let pkt_len = self.write_hdr + chunk.len();
-                    let slot = &mut send_buf[buf_off..buf_off + pkt_len];
-                    if let Some(ref mut h) = hdr {
-                        if self.is_server {
-                            h.write_down(&mut slot[..self.write_hdr]);
-                        } else {
-                            h.write_up(&mut slot[..self.write_hdr]);
-                        }
-                    }
-                    slot[self.write_hdr..].copy_from_slice(chunk);
-                    iovecs[i].write(libc::iovec {
-                        iov_base: slot.as_mut_ptr() as *mut libc::c_void,
-                        iov_len: pkt_len as _,
+                    let hdr_slice = &mut hdr_buf[i * self.write_hdr..(i + 1) * self.write_hdr];
+                    iovecs[i * 2].write(libc::iovec {
+                        iov_base: hdr_slice.as_mut_ptr() as *mut libc::c_void,
+                        iov_len: self.write_hdr as _,
                     });
-                    buf_off += pkt_len;
+                    iovecs[i * 2 + 1].write(libc::iovec {
+                        iov_base: chunk.as_ptr() as *mut libc::c_void,
+                        iov_len: chunk.len() as _,
+                    });
+                    let mut mh: libc::msghdr = unsafe { std::mem::zeroed() };
+                    mh.msg_name = dest.as_ptr() as *mut libc::c_void;
+                    mh.msg_namelen = dest.len() as _;
+                    mh.msg_iov = unsafe { iov_ptr.add(i * 2) };
+                    mh.msg_iovlen = 2 as _;
+                    mmsgs[i].write(libc::mmsghdr {
+                        msg_hdr: mh,
+                        msg_len: 0,
+                    });
                 }
-            }
-
-            let iov_ptr = iovecs.as_mut_ptr() as *mut libc::iovec;
-            for i in 0..batch_n {
-                let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
-                h.msg_name = dest.as_ptr() as *mut libc::c_void;
-                h.msg_namelen = dest.len() as _;
-                h.msg_iov = unsafe { iov_ptr.add(i) };
-                h.msg_iovlen = 1 as _;
-                mmsgs[i].write(libc::mmsghdr {
-                    msg_hdr: h,
-                    msg_len: 0,
-                });
+            } else {
+                for i in 0..batch_n {
+                    let start = (msg_offset + i) * seg_size;
+                    let end = (start + seg_size).min(total_bytes);
+                    let chunk = &transmit.contents[start..end];
+                    iovecs[i].write(libc::iovec {
+                        iov_base: chunk.as_ptr() as *mut libc::c_void,
+                        iov_len: chunk.len() as _,
+                    });
+                    let mut mh: libc::msghdr = unsafe { std::mem::zeroed() };
+                    mh.msg_name = dest.as_ptr() as *mut libc::c_void;
+                    mh.msg_namelen = dest.len() as _;
+                    mh.msg_iov = unsafe { iov_ptr.add(i) };
+                    mh.msg_iovlen = 1 as _;
+                    mmsgs[i].write(libc::mmsghdr {
+                        msg_hdr: mh,
+                        msg_len: 0,
+                    });
+                }
             }
 
             let mmsg_ptr = mmsgs.as_mut_ptr() as *mut libc::mmsghdr;

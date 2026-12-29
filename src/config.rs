@@ -97,6 +97,16 @@ pub struct ListenOpt {
     pub timeout: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RelayTcpOpt {
+    #[serde(default)]
+    pub listen: String,
+    #[serde(default)]
+    pub remote: String,
+    #[serde(default = "default_tcp_timeout")]
+    pub timeout: u64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClientConfig {
     pub server: String,
@@ -122,6 +132,8 @@ pub struct ClientConfig {
     pub redirect_tcp: Option<ListenOpt>,
     #[serde(default)]
     pub tproxy_udp: Option<ListenOpt>,
+    #[serde(default)]
+    pub relay_tcps: Vec<RelayTcpOpt>,
     #[serde(default)]
     pub insecure: bool,
     #[serde(default)]

@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 
 #[derive(Debug)]
 struct SkipServerVerification;
@@ -82,6 +82,7 @@ struct ActiveConn {
     _endpoint: Endpoint,
     conn: Connection,
     fec_enc: Arc<Mutex<FecEncoder>>,
+    fec_notify: Arc<Notify>,
     udp_sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<UdpPacket>>>>,
 }
 
@@ -256,6 +257,7 @@ impl HyClient {
         }
 
         let fec_enc = Arc::new(Mutex::new(FecEncoder::default()));
+        let fec_notify = Arc::new(Notify::new());
         let udp_sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<UdpPacket>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let use_fec = self.cfg.fec;
@@ -289,18 +291,28 @@ impl HyClient {
             });
         }
 
-        // Spawn FEC flush task
+        // Lazy FEC flush task: sleeps indefinitely when no UDP shards are pending (0% idle CPU).
         if use_fec {
             let enc = fec_enc.clone();
+            let notify = fec_notify.clone();
             let fconn = conn.clone();
             tokio::spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_millis(4));
                 loop {
                     tokio::select! {
-                        _ = iv.tick() => {
-                            let ps = enc.lock().await.flush_if_due(std::time::Instant::now());
-                            for p in ps {
-                                let _ = fconn.send_datagram(p.into());
+                        _ = notify.notified() => {
+                            loop {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(8)) => {
+                                        let ps = enc.lock().await.flush_if_due(std::time::Instant::now());
+                                        if ps.is_empty() {
+                                            break;
+                                        }
+                                        for p in ps {
+                                            let _ = fconn.send_datagram(p.into());
+                                        }
+                                    }
+                                    _ = fconn.closed() => return,
+                                }
                             }
                         }
                         _ = fconn.closed() => break,
@@ -321,6 +333,7 @@ impl HyClient {
             _endpoint: endpoint,
             conn,
             fec_enc,
+            fec_notify,
             udp_sessions,
         }))
     }
@@ -382,6 +395,7 @@ impl HyUdpSession {
                 for p in ps {
                     let _ = self.ac.conn.send_datagram(p.into());
                 }
+                self.ac.fec_notify.notify_one();
             } else {
                 self.ac.conn.send_datagram(f.into())?;
             }

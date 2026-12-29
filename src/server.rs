@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 fn load_tls_certs_and_key(
     cert_path: &str,
@@ -239,20 +239,27 @@ struct UdpSession {
 async fn run_server_udp(conn: Connection, use_fec: bool, idle_timeout: Duration) {
     let sessions: Arc<Mutex<HashMap<u32, UdpSession>>> = Arc::new(Mutex::new(HashMap::new()));
     let fec_enc = Arc::new(Mutex::new(FecEncoder::default()));
+    let fec_notify = Arc::new(Notify::new());
     let mut fec_dec = FecDecoder::default();
     let mut defragger = Defragger::default();
 
-    // Optional FEC flush timer task
+    // Lazy FEC flush timer: sleeps indefinitely when no UDP shards are pending (0% idle CPU).
     let flush_task = if use_fec {
         let enc = fec_enc.clone();
+        let notify = fec_notify.clone();
         let c = conn.clone();
         Some(tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_millis(4));
             loop {
-                iv.tick().await;
-                let ps = enc.lock().await.flush_if_due(Instant::now());
-                for p in ps {
-                    let _ = c.send_datagram(p.into());
+                notify.notified().await;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    let ps = enc.lock().await.flush_if_due(Instant::now());
+                    if ps.is_empty() {
+                        break;
+                    }
+                    for p in ps {
+                        let _ = c.send_datagram(p.into());
+                    }
                 }
             }
         }))
@@ -319,6 +326,7 @@ async fn run_server_udp(conn: Connection, use_fec: bool, idle_timeout: Duration)
                     let rsock = sock.clone();
                     let rconn = conn.clone();
                     let renc = fec_enc.clone();
+                    let rnotify = fec_notify.clone();
                     let rsessions = sessions.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 4096];
@@ -354,6 +362,7 @@ async fn run_server_udp(conn: Connection, use_fec: bool, idle_timeout: Duration)
                                         for p in ps {
                                             let _ = rconn.send_datagram(p.into());
                                         }
+                                        rnotify.notify_one();
                                     } else if rconn.send_datagram(f.into()).is_err() {
                                         rsessions.lock().await.remove(&sid);
                                         return;

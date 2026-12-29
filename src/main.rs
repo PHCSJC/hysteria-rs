@@ -96,8 +96,21 @@ fn main() -> Result<()> {
                         }));
                     }
                 }
+                for opt in &cfg.relay_tcps {
+                    if !opt.listen.is_empty() && !opt.remote.is_empty() {
+                        let cc = c.clone();
+                        let l = opt.listen.clone();
+                        let r = opt.remote.clone();
+                        let t = opt.timeout;
+                        tasks.push(tokio::spawn(async move {
+                            tproxy::run_relay_tcp(cc, l, r, t).await
+                        }));
+                    }
+                }
                 if tasks.is_empty() {
-                    anyhow::bail!("no inbound mode enabled (socks5 / redirect_tcp / tproxy_udp)");
+                    anyhow::bail!(
+                        "no inbound mode enabled (socks5 / redirect_tcp / tproxy_udp / relay_tcps)"
+                    );
                 }
                 let _ = tokio::signal::ctrl_c().await;
                 Ok::<(), anyhow::Error>(())
