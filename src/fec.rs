@@ -55,7 +55,7 @@ fn gf() -> &'static GfTables {
 fn gf_inv(a: u8) -> u8 {
     let t = gf();
     debug_assert_ne!(a, 0);
-    t.exp[255 - t.log[a] as usize]
+    t.exp[255 - t.log[a as usize] as usize]
 }
 
 #[inline]
