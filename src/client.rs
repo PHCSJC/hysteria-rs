@@ -79,6 +79,7 @@ fn build_tls_config(cfg: &ClientConfig) -> Result<rustls::ClientConfig> {
 }
 
 struct ActiveConn {
+    _endpoint: Endpoint,
     conn: Connection,
     fec_enc: Arc<Mutex<FecEncoder>>,
     udp_sessions: Arc<Mutex<HashMap<u32, mpsc::Sender<UdpPacket>>>>,
@@ -308,6 +309,7 @@ impl HyClient {
             srv_tx as f64 * 8.0 / 1e6
         );
         Ok(Arc::new(ActiveConn {
+            _endpoint: endpoint,
             conn,
             fec_enc,
             udp_sessions,
@@ -317,6 +319,7 @@ impl HyClient {
     pub async fn dial_tcp(&self, host: &str, port: u16) -> Result<(quinn::SendStream, quinn::RecvStream)> {
         let ac = self.get_conn().await?;
         let (mut send, recv) = ac.conn.open_bi().await?;
+        tracing::debug!("dial TCP -> {}:{}", host, port);
         write_tcp_request(&mut send, host, port).await?;
         Ok((send, recv))
     }

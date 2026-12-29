@@ -177,12 +177,20 @@ async fn handle_client(conn: Connection, cfg: ServerConfig, brutal: Arc<BrutalFa
         };
         tokio::spawn(async move {
             let mut tb = [0u8; 1];
-            if recv.read_exact(&mut tb).await.is_err() || tb[0] != STREAM_TCP {
+            if let Err(e) = recv.read_exact(&mut tb).await {
+                tracing::debug!("accept_bi read type failed: {}", e);
+                return;
+            }
+            if tb[0] != STREAM_TCP {
+                tracing::debug!("accept_bi unexpected stream type: {}", tb[0]);
                 return;
             }
             let (host, port) = match read_tcp_request(&mut recv).await {
                 Ok(v) => v,
-                Err(_) => return,
+                Err(e) => {
+                    tracing::debug!("read_tcp_request failed: {}", e);
+                    return;
+                }
             };
             tracing::debug!("TCP -> {}:{}", host, port);
             let mut target = match TcpStream::connect((host.as_str(), port)).await {

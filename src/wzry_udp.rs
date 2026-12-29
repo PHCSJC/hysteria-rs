@@ -7,7 +7,7 @@ use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use tokio::io::unix::AsyncFd;
@@ -120,6 +120,9 @@ pub struct BatchedWzrySocket {
     write_hdr: usize,
     read_hdr: usize,
     hdr: Mutex<HeaderState>,
+    send_buf: Mutex<Vec<u8>>,
+    recv_buf: Mutex<Vec<u8>>,
+    write_would_block: Arc<AtomicBool>,
     // Optional client-side port hopping targets
     hop_targets: Option<Vec<SocketAddr>>,
     hop_idx: Arc<AtomicUsize>,
@@ -167,6 +170,9 @@ impl BatchedWzrySocket {
             write_hdr,
             read_hdr,
             hdr: Mutex::new(HeaderState::new()),
+            send_buf: Mutex::new(vec![0u8; BATCH_SIZE * MAX_WIRE_PKT]),
+            recv_buf: Mutex::new(vec![0u8; BATCH_SIZE * MAX_WIRE_PKT]),
+            write_would_block: Arc::new(AtomicBool::new(false)),
             hop_targets,
             hop_idx: hop_idx.clone(),
             reported_peer,
@@ -206,35 +212,42 @@ impl BatchedWzrySocket {
             return Ok(());
         }
         let dest = SockAddr::from(self.effective_dest(transmit.destination));
+        let wire_seg = self.write_hdr + seg_size;
         let chunks: Vec<&[u8]> = transmit.contents.chunks(seg_size).collect();
         let n_msgs = chunks.len();
 
-        let mut wire_bufs: Vec<Vec<u8>> = Vec::with_capacity(n_msgs);
-        if self.enable_wzry {
-            let mut hdr = self.hdr.lock().unwrap();
-            for chunk in &chunks {
-                let mut pkt = vec![0u8; self.write_hdr + chunk.len()];
-                if self.is_server {
-                    hdr.write_down(&mut pkt[..self.write_hdr]);
-                } else {
-                    hdr.write_up(&mut pkt[..self.write_hdr]);
-                }
-                pkt[self.write_hdr..].copy_from_slice(chunk);
-                wire_bufs.push(pkt);
-            }
-        } else {
-            for chunk in &chunks {
-                wire_bufs.push(chunk.to_vec());
-            }
+        let mut send_buf = self.send_buf.lock().unwrap();
+        let needed = n_msgs * wire_seg;
+        if send_buf.len() < needed {
+            send_buf.resize(needed, 0);
         }
 
-        let mut iovecs: Vec<libc::iovec> = wire_bufs
-            .iter_mut()
-            .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr() as *mut libc::c_void,
-                iov_len: b.len() as _,
-            })
-            .collect();
+        let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(n_msgs);
+        {
+            let mut hdr = if self.enable_wzry {
+                Some(self.hdr.lock().unwrap())
+            } else {
+                None
+            };
+            let mut offset = 0usize;
+            for chunk in &chunks {
+                let pkt_len = self.write_hdr + chunk.len();
+                let slot = &mut send_buf[offset..offset + pkt_len];
+                if let Some(ref mut h) = hdr {
+                    if self.is_server {
+                        h.write_down(&mut slot[..self.write_hdr]);
+                    } else {
+                        h.write_up(&mut slot[..self.write_hdr]);
+                    }
+                }
+                slot[self.write_hdr..].copy_from_slice(chunk);
+                iovecs.push(libc::iovec {
+                    iov_base: slot.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: pkt_len as _,
+                });
+                offset += pkt_len;
+            }
+        }
 
         let mut mmsgs: Vec<libc::mmsghdr> = Vec::with_capacity(n_msgs);
         for i in 0..n_msgs {
@@ -250,9 +263,32 @@ impl BatchedWzrySocket {
         }
 
         let fd = self.io.get_ref().as_raw_fd();
-        let rc = unsafe { libc::sendmmsg(fd, mmsgs.as_mut_ptr(), n_msgs as libc::c_uint, 0) };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
+        let mut sent = 0usize;
+        while sent < n_msgs {
+            let rc = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    mmsgs[sent..].as_mut_ptr(),
+                    (n_msgs - sent) as libc::c_uint,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if sent > 0 && err.kind() == io::ErrorKind::WouldBlock {
+                    // Best-effort UDP: partial batch already went out; return Ok so QUIC recovers cleanly.
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return if sent > 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                };
+            }
+            sent += rc as usize;
         }
         Ok(())
     }
@@ -267,15 +303,20 @@ impl BatchedWzrySocket {
         if cap == 0 {
             return Ok(0);
         }
-        let mut scratch: Vec<[u8; MAX_WIRE_PKT]> = vec![[0u8; MAX_WIRE_PKT]; cap];
+        let mut recv_buf = self.recv_buf.lock().unwrap();
+        let needed = cap * MAX_WIRE_PKT;
+        if recv_buf.len() < needed {
+            recv_buf.resize(needed, 0);
+        }
         let mut addrs: Vec<libc::sockaddr_storage> = vec![unsafe { std::mem::zeroed() }; cap];
-        let mut iovecs: Vec<libc::iovec> = scratch
-            .iter_mut()
-            .map(|b| libc::iovec {
-                iov_base: b.as_mut_ptr() as *mut libc::c_void,
-                iov_len: b.len() as _,
-            })
-            .collect();
+        let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(cap);
+        for i in 0..cap {
+            let base = i * MAX_WIRE_PKT;
+            iovecs.push(libc::iovec {
+                iov_base: recv_buf[base..].as_mut_ptr() as *mut libc::c_void,
+                iov_len: MAX_WIRE_PKT as _,
+            });
+        }
 
         let mut mmsgs: Vec<libc::mmsghdr> = Vec::with_capacity(cap);
         for i in 0..cap {
@@ -310,13 +351,19 @@ impl BatchedWzrySocket {
             if n <= self.read_hdr {
                 continue;
             }
+            let base = i * MAX_WIRE_PKT;
             let payload_len = (n - self.read_hdr).min(bufs[out_idx].len());
-            bufs[out_idx][..payload_len]
-                .copy_from_slice(&scratch[i][self.read_hdr..self.read_hdr + payload_len]);
+            bufs[out_idx][..payload_len].copy_from_slice(
+                &recv_buf[base + self.read_hdr..base + self.read_hdr + payload_len],
+            );
             let addr = if let Some(rep) = self.reported_peer {
                 rep
             } else {
-                sockaddr_to_std(&addrs[i], mmsgs[i].msg_hdr.msg_namelen)
+                let nlen = mmsgs[i]
+                    .msg_hdr
+                    .msg_namelen
+                    .min(std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
+                sockaddr_to_std(&addrs[i], nlen)
                     .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             };
             meta[out_idx] = RecvMeta {
@@ -340,6 +387,7 @@ fn sockaddr_to_std(ss: &libc::sockaddr_storage, len: libc::socklen_t) -> Option<
 
 struct BatchedPoller {
     io: Arc<AsyncFd<UdpSocket>>,
+    write_would_block: Arc<AtomicBool>,
 }
 
 impl Debug for BatchedPoller {
@@ -350,9 +398,16 @@ impl Debug for BatchedPoller {
 
 impl UdpPoller for BatchedPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        let mut guard = ready!(self.io.poll_write_ready(cx))?;
-        guard.retain_ready();
-        Poll::Ready(Ok(()))
+        loop {
+            let mut guard = ready!(self.io.poll_write_ready(cx))?;
+            if self.write_would_block.swap(false, Ordering::AcqRel) {
+                // Re-arm epoll after a real WouldBlock instead of busy-spinning.
+                guard.clear_ready();
+                continue;
+            }
+            guard.retain_ready();
+            return Poll::Ready(Ok(()));
+        }
     }
 }
 
@@ -360,6 +415,7 @@ impl AsyncUdpSocket for BatchedWzrySocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(BatchedPoller {
             io: self.io.clone(),
+            write_would_block: self.write_would_block.clone(),
         })
     }
 
@@ -369,6 +425,7 @@ impl AsyncUdpSocket for BatchedWzrySocket {
             match self.send_batch_linux(transmit) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.write_would_block.store(true, Ordering::Release);
                     Err(io::Error::from(io::ErrorKind::WouldBlock))
                 }
                 Err(e) => Err(e),
@@ -395,13 +452,14 @@ impl AsyncUdpSocket for BatchedWzrySocket {
             let mut guard = ready!(self.io.poll_read_ready(cx))?;
             match self.recv_batch_linux(bufs, meta) {
                 Ok(0) => {
-                    // All packets in batch were malformed/too short; loop to drain or block.
+                    // All packets in batch were malformed/too short; loop to drain or hit WouldBlock.
                     continue;
                 }
                 Ok(n) => return Poll::Ready(Ok(n)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Clear readiness AND loop so poll_read_ready(cx) re-registers the waker.
                     guard.clear_ready();
-                    return Poll::Pending;
+                    continue;
                 }
                 Err(e) => return Poll::Ready(Err(e)),
             }
@@ -514,5 +572,55 @@ mod tests {
         assert!(multi);
         let ports: Vec<u16> = addrs.iter().map(|a| a.port()).collect();
         assert_eq!(ports, vec![67, 68, 123, 2000, 2001, 2002]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wzry_poll_recv_rearms_after_wouldblock() {
+        let s_raw = create_udp_socket("127.0.0.1:0".parse().unwrap(), 256 * 1024).unwrap();
+        let s_addr = s_raw.local_addr().unwrap();
+        let c_raw = create_udp_socket("127.0.0.1:0".parse().unwrap(), 256 * 1024).unwrap();
+        let (srv, _) = BatchedWzrySocket::new(s_raw, true, true, None, None).unwrap();
+        let (cli, _) = BatchedWzrySocket::new(c_raw, false, true, None, Some(s_addr)).unwrap();
+
+        // First poll must register waker and return Pending when empty.
+        let srv_r = srv.clone();
+        let recv_task = tokio::spawn(async move {
+            std::future::poll_fn(|cx| {
+                let mut b0 = [0u8; 2048];
+                let mut bufs = [IoSliceMut::new(&mut b0)];
+                let mut meta = [RecvMeta {
+                    addr: s_addr,
+                    len: 0,
+                    stride: 0,
+                    ecn: None,
+                    dst_ip: None,
+                }];
+                match srv_r.poll_recv(cx, &mut bufs, &mut meta) {
+                    Poll::Ready(Ok(n)) => Poll::Ready((n, b0[..meta[0].len].to_vec())),
+                    Poll::Ready(Err(e)) => panic!("poll_recv error: {}", e),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let payload = b"hello-wzry-batch".to_vec();
+        let tx = Transmit {
+            destination: s_addr,
+            ecn: None,
+            contents: &payload,
+            segment_size: Some(payload.len()),
+            src_ip: None,
+        };
+        cli.try_send(&tx).unwrap();
+
+        let (n, got) = tokio::time::timeout(std::time::Duration::from_secs(2), recv_task)
+            .await
+            .expect("recv timed out (lost wakeup!)")
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(got, payload);
     }
 }
