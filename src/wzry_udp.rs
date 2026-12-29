@@ -14,7 +14,7 @@ use tokio::io::unix::AsyncFd;
 
 pub const WZRY_UP_HDR: usize = 22;
 pub const WZRY_DOWN_HDR: usize = 14;
-const BATCH_SIZE: usize = 32;
+const BATCH_SIZE: usize = 64;
 const MAX_WIRE_PKT: usize = 2048;
 
 pub fn create_udp_socket(bind_addr: SocketAddr, buf_size: usize) -> io::Result<UdpSocket> {
@@ -213,82 +213,94 @@ impl BatchedWzrySocket {
         }
         let dest = SockAddr::from(self.effective_dest(transmit.destination));
         let wire_seg = self.write_hdr + seg_size;
-        let chunks: Vec<&[u8]> = transmit.contents.chunks(seg_size).collect();
-        let n_msgs = chunks.len();
+        let total_bytes = transmit.contents.len();
+        let total_msgs = (total_bytes + seg_size - 1) / seg_size;
 
         let mut send_buf = self.send_buf.lock().unwrap();
-        let needed = n_msgs * wire_seg;
+        let needed = total_msgs.min(BATCH_SIZE) * wire_seg;
         if send_buf.len() < needed {
             send_buf.resize(needed, 0);
         }
 
-        let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(n_msgs);
-        {
-            let mut hdr = if self.enable_wzry {
-                Some(self.hdr.lock().unwrap())
-            } else {
-                None
-            };
-            let mut offset = 0usize;
-            for chunk in &chunks {
-                let pkt_len = self.write_hdr + chunk.len();
-                let slot = &mut send_buf[offset..offset + pkt_len];
-                if let Some(ref mut h) = hdr {
-                    if self.is_server {
-                        h.write_down(&mut slot[..self.write_hdr]);
-                    } else {
-                        h.write_up(&mut slot[..self.write_hdr]);
-                    }
-                }
-                slot[self.write_hdr..].copy_from_slice(chunk);
-                iovecs.push(libc::iovec {
-                    iov_base: slot.as_mut_ptr() as *mut libc::c_void,
-                    iov_len: pkt_len as _,
-                });
-                offset += pkt_len;
-            }
-        }
-
-        let mut mmsgs: Vec<libc::mmsghdr> = Vec::with_capacity(n_msgs);
-        for i in 0..n_msgs {
-            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-            hdr.msg_name = dest.as_ptr() as *mut libc::c_void;
-            hdr.msg_namelen = dest.len() as _;
-            hdr.msg_iov = &mut iovecs[i];
-            hdr.msg_iovlen = 1 as _;
-            mmsgs.push(libc::mmsghdr {
-                msg_hdr: hdr,
-                msg_len: 0,
-            });
-        }
-
         let fd = self.io.get_ref().as_raw_fd();
-        let mut sent = 0usize;
-        while sent < n_msgs {
-            let rc = unsafe {
-                libc::sendmmsg(
-                    fd,
-                    mmsgs[sent..].as_mut_ptr(),
-                    (n_msgs - sent) as libc::c_uint,
-                    libc::MSG_DONTWAIT as _,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if sent > 0 && err.kind() == io::ErrorKind::WouldBlock {
-                    // Best-effort UDP: partial batch already went out; return Ok so QUIC recovers cleanly.
-                    return Ok(());
-                }
-                return Err(err);
-            }
-            if rc == 0 {
-                return if sent > 0 {
-                    Ok(())
+        let mut msg_offset = 0usize;
+        while msg_offset < total_msgs {
+            let batch_n = (total_msgs - msg_offset).min(BATCH_SIZE);
+            let mut iovecs: [std::mem::MaybeUninit<libc::iovec>; BATCH_SIZE] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut mmsgs: [std::mem::MaybeUninit<libc::mmsghdr>; BATCH_SIZE] =
+                unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+
+            {
+                let mut hdr = if self.enable_wzry {
+                    Some(self.hdr.lock().unwrap())
                 } else {
-                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    None
                 };
+                let mut buf_off = 0usize;
+                for i in 0..batch_n {
+                    let start = (msg_offset + i) * seg_size;
+                    let end = (start + seg_size).min(total_bytes);
+                    let chunk = &transmit.contents[start..end];
+                    let pkt_len = self.write_hdr + chunk.len();
+                    let slot = &mut send_buf[buf_off..buf_off + pkt_len];
+                    if let Some(ref mut h) = hdr {
+                        if self.is_server {
+                            h.write_down(&mut slot[..self.write_hdr]);
+                        } else {
+                            h.write_up(&mut slot[..self.write_hdr]);
+                        }
+                    }
+                    slot[self.write_hdr..].copy_from_slice(chunk);
+                    iovecs[i].write(libc::iovec {
+                        iov_base: slot.as_mut_ptr() as *mut libc::c_void,
+                        iov_len: pkt_len as _,
+                    });
+                    buf_off += pkt_len;
+                }
             }
-            sent += rc as usize;
+
+            let iov_ptr = iovecs.as_mut_ptr() as *mut libc::iovec;
+            for i in 0..batch_n {
+                let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+                h.msg_name = dest.as_ptr() as *mut libc::c_void;
+                h.msg_namelen = dest.len() as _;
+                h.msg_iov = unsafe { iov_ptr.add(i) };
+                h.msg_iovlen = 1 as _;
+                mmsgs[i].write(libc::mmsghdr {
+                    msg_hdr: h,
+                    msg_len: 0,
+                });
+            }
+
+            let mmsg_ptr = mmsgs.as_mut_ptr() as *mut libc::mmsghdr;
+            let mut sent = 0usize;
+            while sent < batch_n {
+                let rc = unsafe {
+                    libc::sendmmsg(
+                        fd,
+                        mmsg_ptr.add(sent),
+                        (batch_n - sent) as libc::c_uint,
+                        libc::MSG_DONTWAIT as _,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if (sent > 0 || msg_offset > 0) && err.kind() == io::ErrorKind::WouldBlock {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                if rc == 0 {
+                    return if sent > 0 || msg_offset > 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    };
+                }
+                sent += rc as usize;
+            }
+            msg_offset += batch_n;
         }
         Ok(())
     }
@@ -308,34 +320,36 @@ impl BatchedWzrySocket {
         if recv_buf.len() < needed {
             recv_buf.resize(needed, 0);
         }
-        let mut addrs: Vec<libc::sockaddr_storage> = vec![unsafe { std::mem::zeroed() }; cap];
-        let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(cap);
+        let mut addrs: [libc::sockaddr_storage; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+        let mut iovecs: [std::mem::MaybeUninit<libc::iovec>; BATCH_SIZE] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+        let mut mmsgs: [std::mem::MaybeUninit<libc::mmsghdr>; BATCH_SIZE] =
+            unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+
+        let iov_ptr = iovecs.as_mut_ptr() as *mut libc::iovec;
         for i in 0..cap {
             let base = i * MAX_WIRE_PKT;
-            iovecs.push(libc::iovec {
+            iovecs[i].write(libc::iovec {
                 iov_base: recv_buf[base..].as_mut_ptr() as *mut libc::c_void,
                 iov_len: MAX_WIRE_PKT as _,
             });
-        }
-
-        let mut mmsgs: Vec<libc::mmsghdr> = Vec::with_capacity(cap);
-        for i in 0..cap {
-            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-            hdr.msg_name = (&mut addrs[i] as *mut libc::sockaddr_storage).cast();
-            hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
-            hdr.msg_iov = &mut iovecs[i];
-            hdr.msg_iovlen = 1 as _;
-            mmsgs.push(libc::mmsghdr {
-                msg_hdr: hdr,
+            let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+            h.msg_name = (&mut addrs[i] as *mut libc::sockaddr_storage).cast();
+            h.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
+            h.msg_iov = unsafe { iov_ptr.add(i) };
+            h.msg_iovlen = 1 as _;
+            mmsgs[i].write(libc::mmsghdr {
+                msg_hdr: h,
                 msg_len: 0,
             });
         }
 
         let fd = self.io.get_ref().as_raw_fd();
+        let mmsg_ptr = mmsgs.as_mut_ptr() as *mut libc::mmsghdr;
         let rc = unsafe {
             libc::recvmmsg(
                 fd,
-                mmsgs.as_mut_ptr(),
+                mmsg_ptr,
                 cap as libc::c_uint,
                 libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
@@ -347,7 +361,8 @@ impl BatchedWzrySocket {
         let got = rc as usize;
         let mut out_idx = 0usize;
         for i in 0..got {
-            let n = mmsgs[i].msg_len as usize;
+            let m = unsafe { mmsgs[i].assume_init_ref() };
+            let n = m.msg_len as usize;
             if n <= self.read_hdr {
                 continue;
             }
@@ -359,7 +374,7 @@ impl BatchedWzrySocket {
             let addr = if let Some(rep) = self.reported_peer {
                 rep
             } else {
-                let nlen = mmsgs[i]
+                let nlen = m
                     .msg_hdr
                     .msg_namelen
                     .min(std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);

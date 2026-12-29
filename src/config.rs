@@ -40,6 +40,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_cwnd_mult() -> f64 {
+    1.0
+}
+
+fn default_initial_mtu() -> u16 {
+    1200
+}
+
+fn default_ack_threshold() -> u64 {
+    0
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     pub listen: String,
@@ -59,6 +71,12 @@ pub struct ServerConfig {
     pub alpn: String,
     #[serde(default = "default_true")]
     pub disable_mtu_discovery: bool,
+    #[serde(default = "default_initial_mtu")]
+    pub initial_mtu: u16,
+    #[serde(default = "default_cwnd_mult")]
+    pub cwnd_mult: f64,
+    #[serde(default = "default_ack_threshold")]
+    pub ack_threshold: u64,
     #[serde(default = "default_udp_idle_timeout")]
     pub udp_idle_timeout: u64,
     #[serde(default = "default_socket_buffer")]
@@ -114,6 +132,12 @@ pub struct ClientConfig {
     pub server_name: String,
     #[serde(default = "default_true")]
     pub disable_mtu_discovery: bool,
+    #[serde(default = "default_initial_mtu")]
+    pub initial_mtu: u16,
+    #[serde(default = "default_cwnd_mult")]
+    pub cwnd_mult: f64,
+    #[serde(default = "default_ack_threshold")]
+    pub ack_threshold: u64,
     #[serde(default = "default_socket_buffer")]
     pub socket_buffer: usize,
     #[serde(default = "default_recv_window_conn")]

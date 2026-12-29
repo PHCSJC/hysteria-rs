@@ -1,13 +1,14 @@
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PKT_INFO_SLOT_COUNT: usize = 5;
 const MIN_SAMPLE_COUNT: u64 = 50;
 const MIN_ACK_RATE: f64 = 0.8;
-const CWND_MULTIPLIER: f64 = 1.6; // quinn's internal pacer refills at 1.25 * cwnd / rtt
+const UPDATE_STRIDE: u32 = 16;
 const DEBUG_PRINT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default)]
@@ -19,31 +20,40 @@ struct PktInfo {
 
 #[derive(Clone)]
 pub struct BrutalController {
-    bps: u64, // target bytes/sec
+    shared_bps: Arc<AtomicU64>, // live target bytes/sec (updated on control handshake)
+    cwnd_mult: f64,
     mtu: u16,
     rtt: Duration,
     ack_rate: f64,
     epoch: Instant,
     slots: [PktInfo; PKT_INFO_SLOT_COUNT],
+    since_update: u32,
     debug: bool,
     last_print: Instant,
 }
 
 impl BrutalController {
-    pub fn new(bps: u64, mtu: u16, now: Instant) -> Self {
+    pub fn new(shared_bps: Arc<AtomicU64>, cwnd_mult: f64, mtu: u16, now: Instant) -> Self {
         let debug = std::env::var("HYSTERIA_BRUTAL_DEBUG")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         Self {
-            bps: bps.max(128 * 1024),
+            shared_bps,
+            cwnd_mult: cwnd_mult.clamp(0.5, 4.0),
             mtu,
             rtt: Duration::from_millis(100),
             ack_rate: 1.0,
             epoch: now,
             slots: [PktInfo::default(); PKT_INFO_SLOT_COUNT],
+            since_update: 0,
             debug,
             last_print: now,
         }
+    }
+
+    #[inline]
+    fn target_bps(&self) -> u64 {
+        self.shared_bps.load(Ordering::Relaxed).max(128 * 1024)
     }
 
     #[inline]
@@ -51,23 +61,27 @@ impl BrutalController {
         now.saturating_duration_since(self.epoch).as_secs() + 1
     }
 
+    #[inline]
     fn record(&mut self, now: Instant, is_loss: bool) {
         let sec = self.sec_of(now);
         let idx = (sec as usize) % PKT_INFO_SLOT_COUNT;
-        if self.slots[idx].sec == sec {
-            if is_loss {
-                self.slots[idx].loss += 1;
-            } else {
-                self.slots[idx].ack += 1;
-            }
-        } else {
+        let rolled = self.slots[idx].sec != sec;
+        if rolled {
             self.slots[idx] = PktInfo {
                 sec,
                 ack: if is_loss { 0 } else { 1 },
                 loss: if is_loss { 1 } else { 0 },
             };
+        } else if is_loss {
+            self.slots[idx].loss += 1;
+        } else {
+            self.slots[idx].ack += 1;
         }
-        self.update_ack_rate(sec, now);
+        self.since_update += 1;
+        if rolled || self.since_update >= UPDATE_STRIDE {
+            self.since_update = 0;
+            self.update_ack_rate(sec, now);
+        }
     }
 
     fn update_ack_rate(&mut self, cur_sec: u64, now: Instant) {
@@ -83,37 +97,45 @@ impl BrutalController {
         let total = ack_cnt + loss_cnt;
         if total < MIN_SAMPLE_COUNT {
             self.ack_rate = 1.0;
-            self.maybe_debug(now, total, ack_cnt, loss_cnt, "low-samples");
+            if self.debug {
+                self.maybe_debug(now, total, ack_cnt, loss_cnt, "low-samples");
+            }
             return;
         }
         let rate = ack_cnt as f64 / total as f64;
         if rate < MIN_ACK_RATE {
             self.ack_rate = MIN_ACK_RATE;
-            self.maybe_debug(now, total, ack_cnt, loss_cnt, "clamped-0.80");
+            if self.debug {
+                self.maybe_debug(now, total, ack_cnt, loss_cnt, "clamped-0.80");
+            }
             return;
         }
         self.ack_rate = rate;
-        self.maybe_debug(now, total, ack_cnt, loss_cnt, "tracked");
+        if self.debug {
+            self.maybe_debug(now, total, ack_cnt, loss_cnt, "tracked");
+        }
     }
 
     fn maybe_debug(&mut self, now: Instant, total: u64, ack: u64, loss: u64, tag: &str) {
-        if self.debug && now.duration_since(self.last_print) >= DEBUG_PRINT_INTERVAL {
+        if now.duration_since(self.last_print) >= DEBUG_PRINT_INTERVAL {
             self.last_print = now;
             tracing::info!(
-                "[Brutal] {} ack_rate={:.2} total={} ack={} loss={} rtt={}ms target_mbps={:.1}",
+                "[Brutal] {} ack_rate={:.2} total={} ack={} loss={} rtt={}ms target_mbps={:.1} mult={:.2}",
                 tag,
                 self.ack_rate,
                 total,
                 ack,
                 loss,
                 self.rtt.as_millis(),
-                (self.bps as f64 * 8.0) / 1e6
+                (self.target_bps() as f64 * 8.0) / 1e6,
+                self.cwnd_mult
             );
         }
     }
 }
 
 impl Controller for BrutalController {
+    #[inline]
     fn on_ack(
         &mut self,
         now: Instant,
@@ -129,6 +151,7 @@ impl Controller for BrutalController {
         self.record(now, false);
     }
 
+    #[inline]
     fn on_congestion_event(
         &mut self,
         now: Instant,
@@ -145,16 +168,17 @@ impl Controller for BrutalController {
         self.mtu = new_mtu.max(1200);
     }
 
+    #[inline]
     fn window(&self) -> u64 {
         let rtt_s = self.rtt.as_secs_f64().max(0.005);
-        let cwnd = (self.bps as f64 * rtt_s * CWND_MULTIPLIER / self.ack_rate) as u64;
+        let cwnd = (self.target_bps() as f64 * rtt_s * self.cwnd_mult / self.ack_rate) as u64;
         cwnd.max(u64::from(self.mtu))
     }
 
     fn metrics(&self) -> ControllerMetrics {
         let mut m = ControllerMetrics::default();
         m.congestion_window = self.window();
-        m.pacing_rate = Some(((self.bps as f64 * 8.0) / self.ack_rate) as u64);
+        m.pacing_rate = Some(((self.target_bps() as f64 * 8.0) / self.ack_rate) as u64);
         m
     }
 
@@ -172,25 +196,55 @@ impl Controller for BrutalController {
 }
 
 pub struct BrutalFactory {
-    bps: Mutex<u64>,
+    cap_bps: u64,
+    shared_bps: Arc<AtomicU64>,
+    cwnd_mult: f64,
+    active_clients: AtomicUsize,
 }
 
 impl BrutalFactory {
-    pub fn new(bps: u64) -> Self {
+    pub fn new(bps: u64, cwnd_mult: f64) -> Self {
+        let cap = bps.max(128 * 1024);
         Self {
-            bps: Mutex::new(bps.max(128 * 1024)),
+            cap_bps: cap,
+            shared_bps: Arc::new(AtomicU64::new(cap)),
+            cwnd_mult,
+            active_clients: AtomicUsize::new(0),
         }
     }
 
     pub fn set_bps(&self, bps: u64) {
-        *self.bps.lock().unwrap() = bps.max(128 * 1024);
+        let v = bps.max(128 * 1024);
+        self.shared_bps.store(v, Ordering::Relaxed);
+    }
+
+    /// Updates target rate immediately for a single active client; when multiple
+    /// clients are connected concurrently, falls back to the configured cap.
+    pub fn on_client_negotiated(&self, negotiated_bps: u64) {
+        let n = self.active_clients.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 && negotiated_bps > 0 {
+            self.set_bps(negotiated_bps.min(self.cap_bps));
+        } else {
+            self.set_bps(self.cap_bps);
+        }
+    }
+
+    pub fn on_client_disconnected(&self) {
+        let prev = self.active_clients.fetch_sub(1, Ordering::Relaxed);
+        if prev <= 1 {
+            self.set_bps(self.cap_bps);
+        }
     }
 }
 
 impl ControllerFactory for BrutalFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        let bps = *self.bps.lock().unwrap();
-        Box::new(BrutalController::new(bps, current_mtu, now))
+        Box::new(BrutalController::new(
+            self.shared_bps.clone(),
+            self.cwnd_mult,
+            current_mtu,
+            now,
+        ))
     }
 }
 
@@ -201,10 +255,12 @@ mod tests {
     #[test]
     fn ack_rate_bounds_and_cwnd_floor() {
         let now = Instant::now();
-        let mut c = BrutalController::new(1_000_000, 1200, now);
+        let bps = Arc::new(AtomicU64::new(1_000_000));
+        let mut c = BrutalController::new(bps.clone(), 1.0, 1200, now);
 
         // Single loss before MIN_SAMPLE_COUNT must keep ack_rate = 1.0 (never 0 / +Inf).
         c.record(now, true);
+        c.update_ack_rate(c.sec_of(now), now);
         assert_eq!(c.ack_rate, 1.0);
 
         // Heavy loss (>20%) with enough samples must clamp at MIN_ACK_RATE.
@@ -214,10 +270,16 @@ mod tests {
         for _ in 0..40 {
             c.record(now, true);
         }
+        c.update_ack_rate(c.sec_of(now), now);
         assert_eq!(c.ack_rate, MIN_ACK_RATE);
 
+        // Live rate update takes effect immediately on window().
+        let w1 = c.window();
+        bps.store(2_000_000, Ordering::Relaxed);
+        assert!(c.window() > w1);
+
         // Low bps still respects mtu floor.
-        let low = BrutalController::new(100, 1280, now);
+        let low = BrutalController::new(Arc::new(AtomicU64::new(100)), 1.0, 1280, now);
         assert!(low.window() >= 1280);
     }
 }

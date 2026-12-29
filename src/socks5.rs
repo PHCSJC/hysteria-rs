@@ -69,8 +69,8 @@ async fn handle_socks5(mut stream: TcpStream, client: Arc<HyClient>) -> Result<(
             let _ = tokio::io::copy_bidirectional_with_sizes(
                 &mut stream,
                 &mut qstream,
-                64 * 1024,
-                64 * 1024,
+                128 * 1024,
+                128 * 1024,
             )
             .await;
             Ok(())

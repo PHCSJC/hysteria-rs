@@ -146,7 +146,7 @@ impl HyClient {
         let up_bps = self.cfg.up_mbps.max(1) * 1_000_000 / 8;
         let down_bps = self.cfg.down_mbps.max(1) * 1_000_000 / 8;
 
-        let brutal = Arc::new(BrutalFactory::new(up_bps));
+        let brutal = Arc::new(BrutalFactory::new(up_bps, self.cfg.cwnd_mult));
         let mut tc = TransportConfig::default();
         tc.stream_receive_window(self.cfg.recv_window_conn.into());
         tc.receive_window(self.cfg.recv_window.into());
@@ -156,6 +156,15 @@ impl HyClient {
         tc.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
         tc.datagram_send_buffer_size(4 * 1024 * 1024);
         tc.congestion_controller_factory(brutal.clone());
+        if self.cfg.initial_mtu >= 1200 {
+            tc.initial_mtu(self.cfg.initial_mtu);
+        }
+        if self.cfg.ack_threshold > 0 {
+            let mut ack_cfg = quinn::AckFrequencyConfig::default();
+            ack_cfg.ack_eliciting_threshold(quinn::VarInt::from_u32(self.cfg.ack_threshold.min(64) as u32));
+            ack_cfg.max_ack_delay(Some(Duration::from_millis(10)));
+            tc.ack_frequency_config(Some(ack_cfg));
+        }
         if self.cfg.disable_mtu_discovery {
             tc.mtu_discovery_config(None);
         }

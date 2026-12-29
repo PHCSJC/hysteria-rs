@@ -43,6 +43,15 @@ fn build_transport_config(cfg: &ServerConfig, brutal: Arc<BrutalFactory>) -> Res
     tc.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
     tc.datagram_send_buffer_size(4 * 1024 * 1024);
     tc.congestion_controller_factory(brutal);
+    if cfg.initial_mtu >= 1200 {
+        tc.initial_mtu(cfg.initial_mtu);
+    }
+    if cfg.ack_threshold > 0 {
+        let mut ack_cfg = quinn::AckFrequencyConfig::default();
+        ack_cfg.ack_eliciting_threshold(quinn::VarInt::from_u32(cfg.ack_threshold.min(64) as u32));
+        ack_cfg.max_ack_delay(Some(Duration::from_millis(10)));
+        tc.ack_frequency_config(Some(ack_cfg));
+    }
     if cfg.disable_mtu_discovery {
         tc.mtu_discovery_config(None);
     }
@@ -70,7 +79,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     } else {
         500 * 1_000_000 / 8
     };
-    let brutal = Arc::new(BrutalFactory::new(initial_bps));
+    let brutal = Arc::new(BrutalFactory::new(initial_bps, cfg.cwnd_mult));
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut qcfg = QuinnServerConfig::with_crypto(Arc::new(quic_crypto));
     qcfg.transport_config(Arc::new(build_transport_config(&cfg, brutal.clone())?));
@@ -144,18 +153,25 @@ async fn handle_client(conn: Connection, cfg: ServerConfig, brutal: Arc<BrutalFa
     if cfg.down_mbps > 0 {
         srv_rx_bps = srv_rx_bps.min(cfg.down_mbps * 1_000_000 / 8);
     }
-    // Note: BrutalFactory sets rate for new connections; update if negotiated lower.
-    if srv_tx_bps > 0 {
-        brutal.set_bps(srv_tx_bps);
+    brutal.on_client_negotiated(srv_tx_bps);
+    struct ClientGuard(Arc<BrutalFactory>);
+    impl Drop for ClientGuard {
+        fn drop(&mut self) {
+            self.0.on_client_disconnected();
+        }
     }
+    let _client_guard = ClientGuard(brutal.clone());
     write_server_hello(&mut ctrl_send, true, srv_tx_bps, srv_rx_bps).await?;
     let _ = ctrl_send.finish();
     tracing::info!(
-        "client {} connected (srv_tx={:.1} Mbps, srv_rx={:.1} Mbps, fec={})",
+        "client {} connected (srv_tx={:.1} Mbps, srv_rx={:.1} Mbps, fec={}, mtu={}, cwnd_mult={:.2}, ack_th={})",
         remote,
         srv_tx_bps as f64 * 8.0 / 1e6,
         srv_rx_bps as f64 * 8.0 / 1e6,
-        cfg.fec
+        cfg.fec,
+        cfg.initial_mtu,
+        cfg.cwnd_mult,
+        cfg.ack_threshold
     );
 
     // Spawn 0-RTT UDP datagram handler
@@ -207,8 +223,8 @@ async fn handle_client(conn: Connection, cfg: ServerConfig, brutal: Arc<BrutalFa
             let _ = tokio::io::copy_bidirectional_with_sizes(
                 &mut qstream,
                 &mut target,
-                64 * 1024,
-                64 * 1024,
+                128 * 1024,
+                128 * 1024,
             )
             .await;
         });
